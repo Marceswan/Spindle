@@ -17,3 +17,17 @@ export function serviceFiles(dbPath: string): { discovery: string; lock: string 
 }
 
 export type ServiceRecord = { protocol: number; pid: number; port: number; token: string };
+
+// One entry of the reply to the service method "sync".
+//   indexed: an incremental pass ran for this request.
+//   current: a pass that started after the request arrived already covers it.
+//   skipped: the directory is gone or is not an SFDX project; `reason` says which.
+export type SyncedProject = {
+  root: string;
+  project_id: number | null;
+  status: "indexed" | "current" | "skipped";
+  first_index: boolean;
+  files_parsed: number;
+  duration_ms: number;
+  reason?: string;
+};

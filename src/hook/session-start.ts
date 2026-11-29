@@ -13,7 +13,7 @@
 //   - Diagnostic log at `<db-dir>/hook.log` is appended on EVERY invocation regardless
 //     of detection outcome — that's the user-visible proof the hook fired. `tail` it.
 
-import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
@@ -28,6 +28,11 @@ const SKIP_DIRS = new Set(["node_modules", "dist", "build", ".git"]);
 
 const STDIN_READ_TIMEOUT_MS = 200;
 
+// The plugin and settings.json can both register this hook. Claude Code runs the two
+// copies in parallel. The second copy inside this window does nothing.
+const DUPLICATE_WINDOW_MS = 10_000;
+const STAMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 export type HookOptions = {
   /** Override cwd resolution (used by tests and the --cwd CLI flag). */
   cwd?: string | undefined;
@@ -35,6 +40,8 @@ export type HookOptions = {
   source?: string | undefined;
   /** Skip the stdin read (used by tests). */
   skipStdin?: boolean;
+  /** Override the session id (used by tests). With no session id there is no duplicate check. */
+  sessionId?: string | undefined;
 };
 
 export type HookResult =
@@ -49,11 +56,13 @@ export type HookResult =
       watcherPid: number | null;
     };
 
-type StdinPayload = {
+export type HookStdinPayload = {
   session_id?: string;
   cwd?: string;
   source?: string;
   hook_event_name?: string;
+  tool_name?: string;
+  tool_input?: Record<string, unknown>;
 };
 
 export async function runSessionStartHook(opts: HookOptions = {}): Promise<HookResult> {
@@ -61,8 +70,11 @@ export async function runSessionStartHook(opts: HookOptions = {}): Promise<HookR
   const cwdRaw = opts.cwd ?? stdin?.cwd ?? process.env["CLAUDE_PROJECT_DIR"] ?? process.cwd();
   const cwd = resolve(cwdRaw);
   const source = opts.source ?? stdin?.source ?? "unknown";
+  const sessionId = opts.sessionId ?? stdin?.session_id;
 
-  const result = await runInner(cwd, source);
+  const result: HookResult = sessionId !== undefined && !claimRun(`${sessionId}-${source}`)
+    ? { status: "skipped", reason: "duplicate-hook-run" }
+    : await runInner(cwd, source);
   writeDiagnosticLog({ cwd, source, result });
   emitHookOutput(result);
   return result;
@@ -89,6 +101,47 @@ async function runInner(cwd: string, _source: string): Promise<HookResult> {
     logger.warn({ err, projectRoot }, "session-start-hook: index failed, skipping");
     return { status: "skipped", reason: `index-failed: ${(err as Error).message}` };
   } finally { await client.close(); }
+}
+
+/**
+ * Returns true for the first caller with this key, and false for a caller that comes
+ * inside the duplicate window. The stamp is created with an exclusive open, so exactly
+ * one of two parallel callers gets it. An error here must never stop the hook.
+ */
+function claimRun(key: string): boolean {
+  try {
+    const dir = join(getDefaultDbDir(), "hook-stamps");
+    mkdirSync(dir, { recursive: true });
+    const stamp = join(dir, key.replace(/[^A-Za-z0-9_.-]/g, "_"));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        writeFileSync(stamp, String(process.pid), { flag: "wx" });
+        pruneStamps(dir);
+        return true;
+      } catch (err) {
+        if ((err as { code?: string }).code !== "EEXIST") return true;
+      }
+      let ageMs: number;
+      try { ageMs = Date.now() - statSync(stamp).mtimeMs; } catch { continue; }
+      if (ageMs < DUPLICATE_WINDOW_MS) return false;
+      // An old stamp is from an earlier start of this session. Only one caller can
+      // rename it away; that caller, or the other one, then creates the new stamp.
+      const old = `${stamp}.${process.pid}.old`;
+      try { renameSync(stamp, old); unlinkSync(old); } catch { /* the other caller has it */ }
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function pruneStamps(dir: string): void {
+  try {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (Date.now() - statSync(path).mtimeMs > STAMP_MAX_AGE_MS) unlinkSync(path);
+    }
+  } catch { /* best effort */ }
 }
 
 /**
@@ -153,14 +206,14 @@ function writeDiagnosticLog(args: { cwd: string; source: string; result: HookRes
  * object on stdin and closes the pipe. If stdin is empty (e.g., manual invocation from
  * a shell with no pipe), we time out fast and fall back to env / cwd.
  */
-async function readStdinJson(): Promise<StdinPayload | null> {
+export async function readStdinJson(): Promise<HookStdinPayload | null> {
   if (process.stdin.isTTY) return null; // interactive shell — no piped input expected
 
-  return new Promise<StdinPayload | null>((resolveP) => {
+  return new Promise<HookStdinPayload | null>((resolveP) => {
     const chunks: Buffer[] = [];
     let settled = false;
 
-    const finish = (payload: StdinPayload | null): void => {
+    const finish = (payload: HookStdinPayload | null): void => {
       if (settled) return;
       settled = true;
       process.stdin.removeAllListeners("data");
@@ -181,7 +234,7 @@ async function readStdinJson(): Promise<StdinPayload | null> {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (raw === "") return finish(null);
       try {
-        const parsed = JSON.parse(raw) as StdinPayload;
+        const parsed = JSON.parse(raw) as HookStdinPayload;
         finish(parsed);
       } catch (err) {
         logger.warn({ err, raw }, "session-start-hook: stdin JSON parse failed");
@@ -209,6 +262,18 @@ async function detectSfdxProject(cwd: string): Promise<Detection> {
   }
 
   return { isSfdx: false };
+}
+
+/** The nearest directory at or above `start` that has a sfdx-project.json file. */
+export function findManifestRoot(start: string): string | null {
+  let current = start;
+  for (let i = 0; i < 8; i++) {
+    if (existsSync(join(current, "sfdx-project.json"))) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+  return null;
 }
 
 function walkUpForSfdxAnchor(start: string): string | null {

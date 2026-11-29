@@ -6,7 +6,7 @@ Spindle replaces grep-and-read loops with single-call graph queries for Salesfor
 
 | | |
 |---|---|
-| **Status** | v1.3.0 — 299 tests passing and 1 skipped, 10 MCP tools live, Claude Code plugin with 4 skills and a SessionStart hook, GitHub Actions matrix release wired up |
+| **Status** | v1.3.0 — 299 tests passing and 1 skipped, 10 MCP tools live, Claude Code plugin with 4 skills and SessionStart and PreToolUse hooks, GitHub Actions matrix release wired up |
 | **Headline** | On a 100-class synthetic corpus, returns answers in about 18% of the tokens a grep+read flow would use, about 60x faster. See [Bench headline](#bench-headline) for the method and its limits. |
 | **Distribution** | Single Bun-compiled binary per platform via GitHub Releases. Cross-compile to darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64 validated. Matrix build wired into `.github/workflows/release.yml`. |
 | **License** | MIT |
@@ -128,14 +128,27 @@ Run index_project at the start of any non-trivial SFDX task.
 Use Grep only for string literals, comments, or files outside the indexer's coverage.
 ```
 
-### SessionStart hook
+### Hooks: automatic index
 
 ```bash
-sfdx-graph-mcp register-hook      # add the hook to ~/.claude/settings.json
-sfdx-graph-mcp unregister-hook    # remove it
+sfdx-graph-mcp register-hook      # add the hooks to ~/.claude/settings.json
+sfdx-graph-mcp unregister-hook    # remove them
 ```
 
-`register-hook` adds a Claude Code SessionStart hook. At the start of each session, the hook looks for an SFDX project at the working directory and runs an incremental index through the shared service. The graph is then current before the first question. The hook always exits 0, so a project that fails to index does not stop the session. It indexes only the project at the working directory. For other projects in the workspace, use `/spindle:index-projects`.
+Two Claude Code hooks keep the graph current with no manual step. `install.sh` registers them, and the plugin ships the same two hooks in `plugins/spindle/hooks/hooks.json`.
+
+| Hook | When it runs | What it does |
+|---|---|---|
+| SessionStart | At the start of each session (startup, resume, clear, compact) | Looks for an SFDX project at the working directory and runs an incremental index through the shared service. The graph is current before the first question. |
+| PreToolUse | Before each Spindle tool call | Makes the project at the working directory, and the project that the call names with `project_id`, indexed, watched and current. A file that changed a moment ago is in the graph when the tool reads it. |
+
+- **No index step for the agent.** If the project at the working directory is not in the graph, the PreToolUse hook indexes it before the first Spindle tool call and tells the model the new `project_id`.
+- **File changes.** The shared service watches each indexed project and reindexes a changed file after a short delay. The PreToolUse hook closes the gap for a tool call that comes immediately after an edit: its sync request goes into the service queue before the tool call.
+- **Cost.** A sync with no changed file took about 40 ms on a 2,000-file synthetic project, plus about 70 ms to start the hook process. Sync requests that arrive together share one index pass.
+- **Safe to fail.** Each hook always exits 0. A project that fails to index does not stop the session or the tool call. `~/.cache/sfdx-graph-mcp/hook.log` has one line for each SessionStart run and for each PreToolUse run that did work or failed.
+- **Both registrations at once.** If the plugin and `settings.json` both register the SessionStart hook, Claude Code runs both copies. The second copy for the same session does nothing.
+- **Tool names.** The `settings.json` PreToolUse hook matches `mcp__sfdx-graph__.*`, so the MCP server key must be `sfdx-graph`, as in the example above. The plugin hook matches the tools of the plugin server.
+- **Scope.** The SessionStart hook indexes only the project at the working directory. For other projects in the workspace, use `/spindle:index-projects`. After a project is indexed, each tool call that names its `project_id` keeps it current.
 
 ### Skills for Claude Code
 

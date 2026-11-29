@@ -1492,3 +1492,36 @@ verification, bounded downloads, same-directory staging, an update lock, and bac
 rollback protect macOS/Linux installs. Windows replacement is manual. Release CI
 requires the public key and signing secrets; see docs/release-signing.md. No release
 is signed until maintainers complete that setup. Old indexes need a full rebuild.
+
+## 21. November 2026: automatic index hooks (implemented)
+
+The graph must be current with no manual `index_project` call. Two Claude Code hooks do
+this. `register-hook` writes both to `settings.json`, and the plugin ships both in
+`plugins/spindle/hooks/hooks.json`.
+
+- **SessionStart** (`session-start-hook`, section 19 path): indexes the SFDX project at
+  the working directory. The plugin copy and the `settings.json` copy run in parallel
+  when both exist. A stamp file per session id and source, created with an exclusive
+  open in `<db-dir>/hook-stamps`, lets one copy run; the other returns with no output.
+- **PreToolUse** (`pre-tool-use-hook`, `src/hook/pre-tool-use.ts`): runs before each
+  Spindle tool call except `index_project`. It sends the service method `sync` with the
+  project root at or above the working directory (the nearest `sfdx-project.json`) and
+  each `*project_id` argument of the tool input. With no root and no id it exits and
+  starts no service.
+
+`sync` (`src/service/host.ts`) calls `ensureWatch` and runs an incremental pass for each
+requested project. Each request gets a tick when it arrives, and each pass gets a tick
+when it starts. A pass whose tick is higher than that of a request has read every change
+made before the request, so the request is answered `current` with no second pass. The
+service queue is serial: the tool call that follows a sync request reads the graph after
+that pass. This closes the gap between a file write and the debounced watcher reindex.
+The hook waits at most 10 seconds; a longer first index continues in the service, and
+the tool call waits behind it in the queue. `SERVICE_PROTOCOL` stays 1: the method is an
+addition, and a hook that reaches an older service gets an error and exits 0.
+
+Matchers: `settings.json` uses `mcp__sfdx-graph__.*` (the server key in `.mcp.json`);
+the plugin uses `mcp__plugin_spindle_sfdx-graph__.*`. The two sets of tool names do not
+overlap, so one tool call starts one hook.
+
+Not done: the SessionStart hook still indexes only the project at the working
+directory. Other projects of a workspace are indexed by `/spindle:index-projects`.

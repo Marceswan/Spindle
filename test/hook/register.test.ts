@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { registerHook, unregisterHook } from "../../src/hook/register.ts";
+import { PRE_TOOL_USE_MATCHER, registerHook, unregisterHook } from "../../src/hook/register.ts";
 
 function newSettingsPath(): string {
   const dir = join(tmpdir(), `spindle-settings-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -42,6 +42,42 @@ describe("registerHook", () => {
 
   });
 
+  test("adds a PreToolUse hook that matches Spindle tools only", () => {
+    registerHook({ settingsPath, binary: "/opt/spindle/sfdx-graph-mcp" });
+    const json = readJson(settingsPath) as { hooks: { PreToolUse: { matcher?: string; hooks: { type: string; command: string }[] }[] } };
+    expect(json.hooks.PreToolUse).toHaveLength(1);
+    const entry = json.hooks.PreToolUse[0]!;
+    expect(entry.matcher).toBe(PRE_TOOL_USE_MATCHER);
+    expect(entry.hooks).toEqual([{ type: "command", command: "/opt/spindle/sfdx-graph-mcp pre-tool-use-hook" }]);
+
+    const matcher = new RegExp(`^(?:${PRE_TOOL_USE_MATCHER})$`);
+    expect(matcher.test("mcp__sfdx-graph__get_field_usage")).toBe(true);
+    expect(matcher.test("mcp__other-server__get_field_usage")).toBe(false);
+    expect(matcher.test("Read")).toBe(false);
+  });
+
+  test("keeps the PreToolUse hooks of other tools and replaces a stale Spindle entry", () => {
+    writeFileSync(settingsPath, JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo bash-guard" }] },
+          { matcher: "mcp__sfdx-graph__.*", hooks: [{ type: "command", command: "/old/path/sfdx-graph-mcp pre-tool-use-hook" }] },
+        ],
+      },
+    }, null, 2));
+    registerHook({ settingsPath, binary: "/opt/spindle/sfdx-graph-mcp" });
+    const json = readJson(settingsPath) as { hooks: { PreToolUse: { matcher?: string; hooks: { command: string }[] }[] } };
+    expect(json.hooks.PreToolUse.map((e) => [e.matcher, e.hooks.map((h) => h.command)])).toEqual([
+      ["Bash", ["echo bash-guard"]],
+      [PRE_TOOL_USE_MATCHER, ["/opt/spindle/sfdx-graph-mcp pre-tool-use-hook"]],
+    ]);
+
+    unregisterHook({ settingsPath });
+    const after = readJson(settingsPath) as { hooks: { PreToolUse: { matcher?: string }[]; SessionStart?: unknown } };
+    expect(after.hooks.PreToolUse.map((e) => e.matcher)).toEqual(["Bash"]);
+    expect(after.hooks.SessionStart).toBeUndefined();
+  });
+
   test("removes legacy SessionEnd stop-watch without touching other hooks", () => {
     writeFileSync(settingsPath, JSON.stringify({ hooks: { SessionEnd: [{ hooks: [
       { type: "command", command: "/old/sfdx-graph-mcp stop-watch" },
@@ -63,7 +99,9 @@ describe("registerHook", () => {
     const json = readJson(settingsPath) as { theme: string; model: string; hooks: { PreToolUse: unknown[]; SessionStart: unknown[] } };
     expect(json.theme).toBe("dark");
     expect(json.model).toBe("claude-opus-4-7");
-    expect(json.hooks.PreToolUse).toHaveLength(1);
+    // The Bash hook of the user is untouched. The Spindle PreToolUse entry is added after it.
+    expect(json.hooks.PreToolUse).toHaveLength(2);
+    expect(json.hooks.PreToolUse[0]).toEqual({ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] });
     expect(json.hooks.SessionStart).toHaveLength(1);
   });
 
