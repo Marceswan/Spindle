@@ -1,5 +1,5 @@
 // CLI entry point. With no arguments, runs the MCP stdio server. Subcommands cover
-// human-driven operations: index, session-start-hook, register-hook, unregister-hook,
+// human-driven operations: index, session-start-hook, pre-tool-use-hook, register-hook, unregister-hook,
 // reset, doctor. See section 15.11 of the design doc.
 
 import { Command } from "commander";
@@ -9,6 +9,7 @@ import { startServer } from "./server.ts";
 import { logger } from "./util/logger.ts";
 import { getDefaultDbPath } from "./util/db-path.ts";
 import { runSessionStartHook } from "./hook/session-start.ts";
+import { runPreToolUseHook } from "./hook/pre-tool-use.ts";
 import { connectService } from "./service/client.ts";
 import { registerHook, unregisterHook } from "./hook/register.ts";
 
@@ -137,6 +138,20 @@ program
   });
 
 program
+  .command("pre-tool-use-hook")
+  .description("Claude Code PreToolUse hook: make the SFDX project current before a Spindle tool call")
+  .option("--cwd <path>", "Override the cwd (defaults to stdin JSON, $CLAUDE_PROJECT_DIR, or process.cwd())")
+  .action(async (opts: { cwd?: string }) => {
+    // Hook must always exit 0 so a failed sync never stops a tool call.
+    try {
+      await runPreToolUseHook(opts.cwd ? { cwd: opts.cwd } : {});
+    } catch (err) {
+      logger.warn({ err }, "pre-tool-use-hook: unexpected error (ignored)");
+    }
+    process.exit(0);
+  });
+
+program
   .command("watch-daemon <project-root>")
   .description("Legacy alias: index through the shared service")
   .action(async (projectRoot: string) => {
@@ -156,7 +171,7 @@ program
 
 program
   .command("register-hook")
-  .description("Register SessionStart and remove obsolete SessionEnd hooks")
+  .description("Register the SessionStart and PreToolUse hooks and remove obsolete SessionEnd hooks")
   .option("--settings <path>", "Override the settings.json path (defaults to $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)")
   .option("--binary <path>", "Override the binary path written to settings.json (defaults to this process's argv[0])")
   .action((opts: { settings?: string; binary?: string }) => {
@@ -178,15 +193,15 @@ program
 
 program
   .command("unregister-hook")
-  .description("Remove the SessionStart hook from ~/.claude/settings.json")
+  .description("Remove the SessionStart and PreToolUse hooks from ~/.claude/settings.json")
   .option("--settings <path>", "Override the settings.json path")
   .action((opts: { settings?: string }) => {
     try {
       const result = unregisterHook(opts.settings ? { settingsPath: opts.settings } : {});
       process.stdout.write(
         result.changed
-          ? `Spindle: removed SessionStart hook from ${result.path}\n`
-          : `Spindle: no SessionStart hook found in ${result.path}\n`,
+          ? `Spindle: removed hooks from ${result.path}\n`
+          : `Spindle: no Spindle hook found in ${result.path}\n`,
       );
     } catch (err) {
       process.stderr.write(`Spindle: unregister-hook failed: ${(err as Error).message}\n`);

@@ -36,6 +36,19 @@ export type ProjectSummary = {
   edgeCount: number;
 };
 
+export type ProjectRoot = { id: number; rootPath: string; indexedAt: number | null };
+
+// The projects with no node or edge counts. The sync path calls this before each tool
+// call, so it must not count rows.
+export function listProjectRoots(store: GraphStore): ProjectRoot[] {
+  return store.db
+    .query<{ id: number; root_path: string; indexed_at: number | null }, []>(
+      "SELECT id, root_path, indexed_at FROM projects ORDER BY id",
+    )
+    .all()
+    .map((p) => ({ id: p.id, rootPath: p.root_path, indexedAt: p.indexed_at }));
+}
+
 export function listProjects(store: GraphStore): ProjectSummary[] {
   type Row = {
     id: number;

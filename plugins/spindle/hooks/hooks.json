@@ -1,0 +1,20 @@
+{
+  "description": "Keeps the Spindle graph current: indexes the SFDX project when a session starts, and syncs it before each Spindle tool call.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sfdx-graph-mcp session-start-hook", "timeout": 120 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__plugin_spindle_sfdx-graph__.*",
+        "hooks": [
+          { "type": "command", "command": "sfdx-graph-mcp pre-tool-use-hook", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}

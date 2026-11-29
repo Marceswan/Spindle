@@ -79,6 +79,24 @@ describe("runSessionStartHook detection", () => {
     }
   });
 
+  test("a second run for the same session and source does nothing", async () => {
+    const dir = makeTempDir();
+    writeValidSfdxProject(dir);
+
+    // The plugin and settings.json can both register the hook; Claude Code runs both in parallel.
+    const [a, b] = await Promise.all([
+      runSessionStartHook({ cwd: dir, skipStdin: true, sessionId: "session-1", source: "startup" }),
+      runSessionStartHook({ cwd: dir, skipStdin: true, sessionId: "session-1", source: "startup" }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual(["indexed", "skipped"]);
+    const skipped = a.status === "skipped" ? a : b;
+    expect(skipped).toEqual({ status: "skipped", reason: "duplicate-hook-run" });
+
+    // Another source of the same session, and another session, still run.
+    expect((await runSessionStartHook({ cwd: dir, skipStdin: true, sessionId: "session-1", source: "compact" })).status).toBe("indexed");
+    expect((await runSessionStartHook({ cwd: dir, skipStdin: true, sessionId: "session-2", source: "startup" })).status).toBe("indexed");
+  });
+
   test("force-app-only directory triggers detection but indexer skip is graceful", async () => {
     const dir = makeTempDir();
     mkdirSync(join(dir, "force-app", "main", "default", "classes"), { recursive: true });

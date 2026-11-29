@@ -10,6 +10,26 @@ follow SemVer once a v1.0 binary ships.
 
 ## [Unreleased]
 
+### Added
+
+- **PreToolUse hook.** `sfdx-graph-mcp pre-tool-use-hook` runs before each Spindle tool
+  call. It makes the SFDX project at the working directory, and the project that the call
+  names with `project_id`, indexed, watched and current. A project that is not in the graph
+  is indexed before the first tool call, and a file that changed a moment before a query is
+  in the graph when the tool reads it. The hook always exits 0.
+- **Service method `sync`.** The hook calls it. Requests that arrive together share one
+  incremental pass: a pass that started after a request arrived covers that request. The
+  protocol number does not change.
+- **Hooks in the plugin.** `plugins/spindle/hooks/hooks.json` ships the SessionStart and
+  PreToolUse hooks, so a plugin install indexes with no `register-hook` step.
+
+### Changed
+
+- `register-hook` adds the PreToolUse hook (matcher `mcp__sfdx-graph__.*`) with the
+  SessionStart hook, and `unregister-hook` removes both. Hooks of other tools are kept.
+- A second SessionStart hook run for the same session and source inside 10 seconds does
+  nothing. This is the case when the plugin and `settings.json` both register the hook.
+
 ---
 
 ## [v1.3.0] — 2026-11-27

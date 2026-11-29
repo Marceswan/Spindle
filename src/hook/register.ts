@@ -1,11 +1,13 @@
-// Idempotent registration/removal of Spindle's SessionStart hook in Claude Code's
-// settings.json.
+// Idempotent registration/removal of Spindle's SessionStart and PreToolUse hooks in
+// Claude Code's settings.json.
 //
 // Settings shape:
-//   { "hooks": { "SessionStart": [ { "matcher": "startup", "hooks": [ ... ] } ] } }
+//   { "hooks": { "SessionStart": [ { "hooks": [ ... ] } ],
+//                "PreToolUse":   [ { "matcher": "mcp__sfdx-graph__.*", "hooks": [ ... ] } ] } }
 //
-// We identify our own entry by command suffix "sfdx-graph-mcp session-start-hook" so
-// reinstalls at a different binary path replace the old entry rather than duplicating.
+// We identify our own entries by the subcommand ("session-start-hook",
+// "pre-tool-use-hook") so reinstalls at a different binary path replace the old entry
+// rather than duplicating.
 
 import {
   existsSync,
@@ -20,6 +22,10 @@ import { dirname, join } from "node:path";
 import { execPath } from "node:process";
 
 const START_HOOK_SUFFIX = "session-start-hook";
+const PRE_TOOL_HOOK_SUFFIX = "pre-tool-use-hook";
+// Tools of a server with the key "sfdx-graph" in .mcp.json or in the user settings. The
+// plugin has its own hooks file for its tool names (mcp__plugin_spindle_sfdx-graph__*).
+export const PRE_TOOL_USE_MATCHER = "mcp__sfdx-graph__.*";
 const STOP_HOOK_SUFFIX = "stop-watch";
 const SPINDLE_BINARY_NAME = "sfdx-graph-mcp";
 
@@ -37,6 +43,7 @@ type Settings = {
   hooks?: {
     SessionStart?: MatcherEntry[];
     SessionEnd?: MatcherEntry[];
+    PreToolUse?: MatcherEntry[];
     [event: string]: MatcherEntry[] | undefined;
   };
   [key: string]: unknown;
@@ -65,7 +72,11 @@ function resolveSelfBinary(): string {
 }
 
 function buildSessionStartCommand(binary: string): string {
-  return `${quoteIfNeeded(binary)} session-start-hook`;
+  return `${quoteIfNeeded(binary)} ${START_HOOK_SUFFIX}`;
+}
+
+function buildPreToolUseCommand(binary: string): string {
+  return `${quoteIfNeeded(binary)} ${PRE_TOOL_HOOK_SUFFIX}`;
 }
 
 function quoteIfNeeded(p: string): string {
@@ -130,6 +141,10 @@ export function registerHook(opts: RegisterOptions = {}): RegisterResult {
   // re-firing is cheap.
   upsertHook(settings, "SessionStart", null, startCommand, isSessionStartHook);
 
+  // PreToolUse: before each Spindle tool call, make the project current. The matcher
+  // limits the hook to Spindle tools, so no other tool call pays for it.
+  upsertHook(settings, "PreToolUse", PRE_TOOL_USE_MATCHER, buildPreToolUseCommand(binary), isPreToolUseHook);
+
   // Existing SessionEnd hooks must not stop work belonging to another client.
   // The shared service observes connection lifetimes directly.
   stripEvent(settings, "SessionEnd", isSessionEndHook);
@@ -143,7 +158,7 @@ export function registerHook(opts: RegisterOptions = {}): RegisterResult {
 
 function upsertHook(
   settings: Settings,
-  event: "SessionStart" | "SessionEnd",
+  event: "SessionStart" | "SessionEnd" | "PreToolUse",
   matcher: string | null,
   command: string,
   ownership: (h: HookEntry) => boolean,
@@ -187,6 +202,7 @@ export function unregisterHook(opts: { settingsPath?: string } = {}): RegisterRe
 
   stripEvent(settings, "SessionStart", isSessionStartHook);
   stripEvent(settings, "SessionEnd", isSessionEndHook);
+  stripEvent(settings, "PreToolUse", isPreToolUseHook);
 
   if (settings.hooks && Object.keys(settings.hooks).length === 0) {
     delete settings.hooks;
@@ -201,7 +217,7 @@ export function unregisterHook(opts: { settingsPath?: string } = {}): RegisterRe
 
 function stripEvent(
   settings: Settings,
-  event: "SessionStart" | "SessionEnd",
+  event: "SessionStart" | "SessionEnd" | "PreToolUse",
   ownership: (h: HookEntry) => boolean,
 ): void {
   const list = settings.hooks?.[event];
@@ -224,6 +240,10 @@ function stripEvent(
 
 function isSessionStartHook(h: HookEntry): boolean {
   return hasSubcommand(h, START_HOOK_SUFFIX);
+}
+
+function isPreToolUseHook(h: HookEntry): boolean {
+  return hasSubcommand(h, PRE_TOOL_HOOK_SUFFIX);
 }
 
 function isSessionEndHook(h: HookEntry): boolean {

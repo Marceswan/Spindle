@@ -6,12 +6,13 @@ import { isAbsolute } from "node:path";
 import { watch, type FSWatcher } from "chokidar";
 import { GraphStore } from "../graph/store.ts";
 import { getDefaultDbPath } from "../util/db-path.ts";
-import { indexProject } from "../pipeline/index-project.ts";
+import { indexProject, type IndexProjectResult } from "../pipeline/index-project.ts";
 import { readProjectManifest } from "../pipeline/discover.ts";
 import { isWatchIgnored } from "./watch-ignore.ts";
 import { logger } from "../util/logger.ts";
 import { toolsWithStore } from "./tools.ts";
-import { canonicalDbPath, serviceFiles, SERVICE_PROTOCOL, MAX_FRAME_BYTES } from "./paths.ts";
+import { listProjectRoots } from "../graph/queries.ts";
+import { canonicalDbPath, serviceFiles, SERVICE_PROTOCOL, MAX_FRAME_BYTES, type SyncedProject } from "./paths.ts";
 
 // OS-managed SQLite write lock survives startup races and is released on crash.
 // Never unlink this file: contenders must lock the same inode throughout teardown.
@@ -60,6 +61,15 @@ export async function runService(rawDbPath = getDefaultDbPath()): Promise<void> 
     } catch { return []; }
   };
 
+  // An index pass that started after a sync request arrived has read every change made
+  // before that request. So requests that arrive together share one pass.
+  let tick = 0;
+  const passTick = new Map<string, number>();
+  const indexRoot = (root: string): Promise<IndexProjectResult> => {
+    passTick.set(root, ++tick);
+    return indexProject(root, store, { mode: "incremental" });
+  };
+
   const ensureWatch = (rawRoot: string): string => {
     const root = realpathSync(rawRoot);
     if (watchers.has(root)) return root;
@@ -75,11 +85,52 @@ export async function runService(rawDbPath = getDefaultDbPath()): Promise<void> 
       if (state.timer) clearTimeout(state.timer);
       state.timer = setTimeout(() => {
         state.timer = null;
-        if (!stopping) void enqueue(async () => { await indexProject(root, store, { mode: "incremental" }); }).catch(() => {});
+        if (!stopping) void enqueue(async () => { await indexRoot(root); }).catch(() => {});
       }, 300);
     });
     writeDiscovery();
     return root;
+  };
+
+  // Makes each requested project watched and current. A hook calls this before a tool call;
+  // the queue is serial, so the tool call that follows reads the graph after this pass.
+  const syncProjects = async (params: unknown, arrival: number): Promise<{ projects: SyncedProject[] }> => {
+    const input = (params ?? {}) as { project_roots?: unknown; project_ids?: unknown };
+    const known = listProjectRoots(store);
+    const requested: string[] = [];
+    if (Array.isArray(input.project_roots)) {
+      for (const root of input.project_roots) if (typeof root === "string" && isAbsolute(root)) requested.push(root);
+    }
+    if (Array.isArray(input.project_ids)) {
+      for (const id of input.project_ids) {
+        const row = known.find(p => p.id === id);
+        if (row) requested.push(row.rootPath);
+      }
+    }
+    const projects: SyncedProject[] = [];
+    const seen = new Set<string>();
+    const skipped = (root: string, err: unknown): SyncedProject =>
+      ({ root, project_id: null, status: "skipped", first_index: false, files_parsed: 0, duration_ms: 0, reason: String((err as Error).message) });
+    for (const raw of requested) {
+      let root: string;
+      // A directory that is gone, or that is not an SFDX project, gets no watcher.
+      try { root = realpathSync(raw); readProjectManifest(root); } catch (err) { projects.push(skipped(raw, err)); continue; }
+      if (seen.has(root)) continue;
+      seen.add(root);
+      const before = known.find(p => p.rootPath === root);
+      const firstIndex = before === undefined || before.indexedAt === null;
+      ensureWatch(root);
+      const projectId = (): number | null => before?.id ?? listProjectRoots(store).find(p => p.rootPath === root)?.id ?? null;
+      if ((passTick.get(root) ?? 0) > arrival) {
+        projects.push({ root, project_id: projectId(), status: "current", first_index: false, files_parsed: 0, duration_ms: 0 });
+        continue;
+      }
+      try {
+        const result = await indexRoot(root);
+        projects.push({ root, project_id: projectId(), status: "indexed", first_index: firstIndex, files_parsed: result.filesParsed, duration_ms: result.durationMs });
+      } catch (err) { projects.push(skipped(root, err)); }
+    }
+    return { projects };
   };
 
   const server = createServer(socket => {
@@ -127,7 +178,9 @@ export async function runService(rawDbPath = getDefaultDbPath()): Promise<void> 
           reply(id, { result: { pid: process.pid, protocol: SERVICE_PROTOCOL } });
           continue;
         }
+        const arrival = ++tick;
         void enqueue(async () => {
+          if (method === "sync") return await syncProjects(params, arrival);
           if (method === "status") return { pid: process.pid, clients: clients.size, watchers: watchers.size, dbPath };
           if (method === "list") return toolsWithStore.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
           if (method === "stop-watch") {
@@ -155,6 +208,7 @@ export async function runService(rawDbPath = getDefaultDbPath()): Promise<void> 
             readProjectManifest(root);
             // Subscribe before indexing so file changes during indexing are queued.
             ensureWatch(root);
+            passTick.set(root, ++tick);
             args = { ...args, project_root: root };
           }
           return await tool.handler(args, store);
@@ -206,7 +260,7 @@ export async function runService(rawDbPath = getDefaultDbPath()): Promise<void> 
         readProjectManifest(root);
         ensureWatch(root);
         // Changes that happened while no service ran.
-        void enqueue(async () => { await indexProject(root, store, { mode: "incremental" }); }).catch(() => {});
+        void enqueue(async () => { await indexRoot(root); }).catch(() => {});
       } catch (err) { logger.debug({ err, root: previous }, "watched root of the stopped service is gone"); }
     }
     armIdle(10000); // Give the spawning client time to connect.

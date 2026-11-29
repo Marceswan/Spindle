@@ -139,6 +139,40 @@ test("index_project on a directory that is not an SFDX project leaves no watcher
   }
 }, 30000);
 
+test("sync indexes and watches a project; requests that arrive together share a pass", async () => {
+  const home = mkdtempSync(join(tmpdir(), "spindle-sync-"));
+  const client = await connectService(join(home, "graph.db"));
+  try {
+    const fixture = realpathSync(join(import.meta.dir, "../fixtures/sample-sfdx-project"));
+    type Reply = { projects: { root: string; project_id: number | null; status: string; first_index: boolean; files_parsed: number; reason?: string }[] };
+    const first = await client.request("sync", { project_roots: [fixture] }) as Reply;
+    expect(first.projects).toHaveLength(1);
+    expect(first.projects[0]).toMatchObject({ root: fixture, status: "indexed", first_index: true });
+    expect((await client.request("status") as { watchers: number }).watchers).toBe(1);
+    const projectId = first.projects[0]!.project_id!;
+
+    // Five requests sent together need at most two passes: the pass that starts after
+    // the last request arrived covers every request before it.
+    const burst = await Promise.all(Array.from({ length: 5 }, () => client.request("sync", { project_ids: [projectId] }) as Promise<Reply>));
+    const statuses = burst.map(reply => reply.projects[0]!.status);
+    expect(statuses.filter(s => s === "indexed").length).toBeLessThanOrEqual(2);
+    expect(statuses.filter(s => s === "indexed" || s === "current")).toHaveLength(5);
+    expect(burst.every(reply => reply.projects[0]!.project_id === projectId && !reply.projects[0]!.first_index)).toBe(true);
+
+    // A directory that is not an SFDX project, a relative path and an unknown id get no watcher.
+    const plain = join(home, "plain");
+    mkdirSync(plain);
+    const refused = await client.request("sync", { project_roots: [plain, "relative/path"], project_ids: [999] }) as Reply;
+    expect(refused.projects).toHaveLength(1);
+    expect(refused.projects[0]).toMatchObject({ status: "skipped", project_id: null });
+    expect(refused.projects[0]!.reason).toContain("sfdx-project.json");
+    expect((await client.request("status") as { watchers: number }).watchers).toBe(1);
+  } finally {
+    await client.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 30000);
+
 test("a project indexed through a symlink is watched and stored under its real path", async () => {
   const home = mkdtempSync(join(tmpdir(), "spindle-link-"));
   const client = await connectService(join(home, "graph.db"));
